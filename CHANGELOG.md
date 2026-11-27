@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Screenshots use a neutral example name.
+
 ## 1.0.1
 
 - Editor: the text box no longer disappears while typing when a weather entity is set.
