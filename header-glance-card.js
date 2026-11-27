@@ -88,6 +88,15 @@
     if (last < s.length) out.push({ type: "text", text: s.slice(last) });
     return out;
   };
+  // Key-order independent fingerprint of a configuration, without empty or unused chip settings.
+  const sortKeys = (_k, v) => (isObj(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v);
+  const canonical = (config) => {
+    const c = clone(config) || {};
+    const used = new Set(parseContent(c.content).filter((x) => x.type === "entity").map((x) => x.entity));
+    if (isObj(c.chips)) for (const k of Object.keys(c.chips)) if (!used.has(k) || !isObj(c.chips[k]) || !Object.keys(c.chips[k]).length) delete c.chips[k];
+    if (!isObj(c.chips) || !Object.keys(c.chips).length) delete c.chips;
+    return JSON.stringify(c, sortKeys);
+  };
   const firstName = (hass) => String(hass?.user?.name || "").trim().split(/\s+/)[0] || "";
 
   // Turns an older mysmart-prose-card configuration into this card's format.
@@ -565,10 +574,10 @@
 
     setConfig(raw) {
       const { config, migrated } = normalize(raw);
-      const sig = JSON.stringify(config);
+      const sig = canonical(config);
       // Home Assistant echoes every change back; ignore our own echoes so the caret stays put.
-      this._emitted = this._emitted.filter((x) => Date.now() - x.at < 1500);
-      if (this._config && (this._emitted.some((x) => x.sig === sig) || JSON.stringify(this._config) === sig)) return;
+      this._emitted = this._emitted.filter((x) => Date.now() - x.at < 5000);
+      if (this._config && (this._emitted.some((x) => x.sig === sig) || canonical(this._config) === sig)) return;
       this._config = config;
       if (migrated) { this._migrated = true; setTimeout(() => this._commit(), 0); }
       this._render();
@@ -582,7 +591,8 @@
       const used = new Set(parseContent(config.content).filter((x) => x.type === "entity").map((x) => x.entity));
       for (const k of Object.keys(config.chips || {})) if (!used.has(k) || !Object.keys(config.chips[k]).length) delete config.chips[k];
       if (!Object.keys(config.chips || {}).length) delete config.chips;
-      this._emitted.push({ sig: JSON.stringify(normalize(config).config), at: Date.now() });
+      this._emitted.push({ sig: canonical(normalize(config).config), at: Date.now() });
+      this._emitted = this._emitted.slice(-30);
       this.dispatchEvent(new CustomEvent("config-changed", { bubbles: true, composed: true, detail: { config } }));
     }
     _set(key, value) {
@@ -646,6 +656,9 @@
     _render() {
       if (!this._config) return;
       pickLang(this._hass);
+      // If the text box had focus, put the caret back where it was after rebuilding.
+      const hadFocus = !!this._rich && this._rich.isConnected && this.shadowRoot.activeElement === this._rich;
+      if (hadFocus) this._saveRange(this._rich);
       const c = this._config;
       const root = this._el("div", { class: "ed" });
       if (this._migrated) root.append(this._el("div", { class: "notice", role: "status", text: t("migrated") }));
@@ -671,7 +684,8 @@
       rich.addEventListener("input", (e) => this._onRichInput(e, rich));
       rich.addEventListener("click", (e) => {
         const tok = e.target.closest?.(".tok[data-entity]");
-        if (tok) { this._open = this._open === tok.dataset.entity ? null : tok.dataset.entity; this._render(); }
+        if (tok) { this._flush(rich); this._open = this._open === tok.dataset.entity ? null : tok.dataset.entity; this._render(); }
+        else if (this._picker) { this._picker = null; this._render(); }
       });
       rich.addEventListener("keyup", () => this._saveRange(rich));
       rich.addEventListener("mouseup", () => this._saveRange(rich));
@@ -686,11 +700,7 @@
       root.append(this._el("div", { class: "sec" }, this._el("h3", { text: t("secText") }), rich, bar));
 
       // chip list
-      const entities = [...new Set(parseContent(c.content).filter((x) => x.type === "entity").map((x) => x.entity))];
-      const list = this._el("div", { class: "sec" }, this._el("h3", { text: t("secChips", { n: entities.length }) }));
-      if (!entities.length) list.append(this._el("div", { class: "empty", text: t("noChips") }));
-      for (const id of entities) list.append(this._chipRow(id));
-      root.append(list);
+      root.append(this._chipList());
 
       // appearance
       root.append(this._el("div", { class: "sec" }, this._el("h3", { text: t("secLook") }),
@@ -699,6 +709,32 @@
 
       this.shadowRoot.replaceChildren(this._el("style", { text: EDITOR_CSS }), root);
       if (this._picker) this.shadowRoot.querySelector(".picker input")?.focus();
+      else if (hadFocus) { rich.focus(); this._setCaret(rich, this._savedRange); }
+    }
+    _setCaret(rich, offset) {
+      if (offset == null) return;
+      let left = offset;
+      const range = document.createRange();
+      const walk = (node) => {
+        for (const n of node.childNodes) {
+          if (n.nodeType === 3) {
+            const len = n.nodeValue.length;
+            if (left <= len) { range.setStart(n, left); return true; }
+            left -= len;
+          } else if (n.dataset?.token) {
+            left -= n.dataset.token.length;
+            if (left <= 0) { range.setStartAfter(n); return true; }
+          } else if (n.nodeName === "BR") {
+            left -= 1;
+            if (left <= 0) { range.setStartAfter(n); return true; }
+          } else if (walk(n)) return true;
+        }
+        return false;
+      };
+      if (!walk(rich)) { range.selectNodeContents(rich); range.collapse(false); }
+      range.collapse(true);
+      const sel = this.shadowRoot.getSelection ? this.shadowRoot.getSelection() : window.getSelection();
+      if (sel) { sel.removeAllRanges(); sel.addRange(range); }
     }
 
     _chipRow(entity) {
@@ -792,14 +828,17 @@
       // refresh only the chip list, keeping the caret in the text
       this._renderListOnly();
     }
-    _renderListOnly() {
-      const old = this.shadowRoot.querySelectorAll(".sec")[2];
-      if (!old) return;
+    _chipList() {
       const entities = [...new Set(parseContent(this._config.content).filter((x) => x.type === "entity").map((x) => x.entity))];
-      const list = this._el("div", { class: "sec" }, this._el("h3", { text: t("secChips", { n: entities.length }) }));
+      const list = this._el("div", { class: "sec", "data-part": "chips" }, this._el("h3", { text: t("secChips", { n: entities.length }) }));
       if (!entities.length) list.append(this._el("div", { class: "empty", text: t("noChips") }));
       for (const id of entities) list.append(this._chipRow(id));
-      old.replaceWith(list);
+      return list;
+    }
+    // Refreshes only the chip list, so the text box and its caret are left alone.
+    _renderListOnly() {
+      const old = this.shadowRoot.querySelector('[data-part="chips"]');
+      if (old) old.replaceWith(this._chipList());
     }
     _saveRange(rich) {
       const sel = this.shadowRoot.getSelection ? this.shadowRoot.getSelection() : window.getSelection();
