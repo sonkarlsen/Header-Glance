@@ -17,7 +17,7 @@
   "use strict";
   const TAG = "header-glance-card";
   const EDITOR_TAG = "header-glance-card-editor";
-  const VERSION = "1.0.0";
+  const VERSION = "1.0.1";
   if (customElements.get(TAG)) return;
 
   /* ------------------------------------------------------------------ text */
